@@ -4,85 +4,229 @@ on:
   push:
     branches: [main]
     paths:
-      - '*.zip'
+      - 'liveedge.zip'
       - '.github/workflows/build-apk.yml'
   workflow_dispatch:
 
 permissions:
   contents: write
 
+concurrency:
+  group: liveedge-apk-build
+  cancel-in-progress: false
+
 jobs:
   build:
     runs-on: ubuntu-latest
+
     steps:
-      - uses: actions/checkout@v4
+      - name: Check out repository
+        uses: actions/checkout@v4
 
-      - name: Unzip the project
+      - name: Select and extract the latest LiveEdge project ZIP
+        shell: bash
         run: |
-          ZIP=$(ls *.zip 2>/dev/null | head -n 1)
-          if [ -z "$ZIP" ]; then echo "No .zip found in the repo root"; exit 1; fi
-          echo "Using $ZIP"
-          mkdir -p "$RUNNER_TEMP/src"
-          unzip -q "$ZIP" -d "$RUNNER_TEMP/src"
-          PKG=$(find "$RUNNER_TEMP/src" -name package.json -not -path '*/node_modules/*' | head -n 1)
-          if [ -z "$PKG" ]; then echo "No package.json inside the zip"; exit 1; fi
-          echo "PROJECT_DIR=$(dirname "$PKG")" >> "$GITHUB_ENV"
+          set -euo pipefail
 
-      - uses: actions/setup-node@v4
+          ZIP="liveedge.zip"
+          if [[ ! -f "$ZIP" ]]; then
+            echo "::error::Expected project archive '$ZIP' was not found in the repository root."
+            echo "Upload the latest project using the exact filename liveedge.zip."
+            exit 1
+          fi
+
+          echo "Building project archive: $ZIP"
+          sha256sum "$ZIP"
+
+          mkdir -p "$RUNNER_TEMP/liveedge-src"
+          unzip -q "$ZIP" -d "$RUNNER_TEMP/liveedge-src"
+
+          mapfile -t PACKAGES < <(
+            find "$RUNNER_TEMP/liveedge-src" \
+              -type f -name package.json \
+              -not -path '*/node_modules/*' \
+              -not -path '*/.git/*' | sort
+          )
+
+          if [[ "${#PACKAGES[@]}" -ne 1 ]]; then
+            echo "::error::Expected exactly one project package.json, found ${#PACKAGES[@]}."
+            printf '%s\n' "${PACKAGES[@]}"
+            exit 1
+          fi
+
+          PROJECT_DIR="$(dirname "${PACKAGES[0]}")"
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "Project directory: $PROJECT_DIR"
+
+          if [[ ! -d "$PROJECT_DIR/android-res" ]]; then
+            echo "::error::android-res directory is missing from the project ZIP."
+            exit 1
+          fi
+
+          if [[ ! -f "$PROJECT_DIR/capacitor.config.json" && ! -f "$PROJECT_DIR/capacitor.config.ts" ]]; then
+            echo "::error::Capacitor configuration was not found in the project ZIP."
+            exit 1
+          fi
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
         with:
           node-version: 20
+          cache: npm
+          cache-dependency-path: ${{ env.PROJECT_DIR }}/package-lock.json
 
-      - uses: actions/setup-java@v4
+      - name: Set up Java
+        uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: 17
 
-      - name: Install, test and build web app
+      - name: Install dependencies, run available tests and build web app
         working-directory: ${{ env.PROJECT_DIR }}
+        shell: bash
         run: |
-          npm install
-          npm test
-          npm run build
+          set -euo pipefail
 
-      - name: Add Android project
-        working-directory: ${{ env.PROJECT_DIR }}
-        run: |
-          if [ ! -d android ]; then npx cap add android; fi
-          npx cap sync android
-
-      - name: Apply icon, splash and theme
-        working-directory: ${{ env.PROJECT_DIR }}
-        run: cp -r android-res/. android/app/src/main/res/
-
-      - name: Set version from run number
-        working-directory: ${{ env.PROJECT_DIR }}
-        run: |
-          sed -i "s/versionCode 1/versionCode ${{ github.run_number }}/" android/app/build.gradle
-          sed -i "s/versionName \"1.0\"/versionName \"1.${{ github.run_number }}\"/" android/app/build.gradle
-
-      - name: Use the fixed signing key
-        # Same key every build, so each new APK installs over the old one.
-        working-directory: ${{ env.PROJECT_DIR }}
-        run: |
-          mkdir -p ~/.android
-          if [ -f signing/debug.keystore ]; then
-            cp signing/debug.keystore ~/.android/debug.keystore
+          if [[ -f package-lock.json ]]; then
+            npm ci
           else
-            echo "WARNING: signing/debug.keystore missing. Updates will not install over older versions."
+            echo "No package-lock.json found; using npm install."
+            npm install
           fi
 
-      - name: Build APK
-        working-directory: ${{ env.PROJECT_DIR }}/android
+          if node -e "process.exit(require('./package.json').scripts?.test ? 0 : 1)"; then
+            npm test -- --run
+          else
+            echo "No test script is defined; skipping tests."
+          fi
+
+          npm run build
+
+      - name: Add and synchronize Android project
+        working-directory: ${{ env.PROJECT_DIR }}
+        shell: bash
         run: |
+          set -euo pipefail
+
+          if [[ ! -d android ]]; then
+            npx cap add android
+          fi
+
+          npx cap sync android
+
+          if [[ ! -f android/gradlew ]]; then
+            echo "::error::Android Gradle wrapper was not generated."
+            exit 1
+          fi
+
+      - name: Apply Android icons, splash screens and theme
+        working-directory: ${{ env.PROJECT_DIR }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -d android-res
+          test -d android/app/src/main/res
+          cp -R android-res/. android/app/src/main/res/
+
+      - name: Set Android version
+        working-directory: ${{ env.PROJECT_DIR }}
+        env:
+          BUILD_NUMBER: ${{ github.run_number }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          GRADLE_FILE="android/app/build.gradle"
+          if [[ ! -f "$GRADLE_FILE" ]]; then
+            GRADLE_FILE="android/app/build.gradle.kts"
+          fi
+
+          if [[ ! -f "$GRADLE_FILE" ]]; then
+            echo "::error::Could not find app/build.gradle or app/build.gradle.kts."
+            exit 1
+          fi
+
+          python3 - "$GRADLE_FILE" "$BUILD_NUMBER" <<'PY'
+          import pathlib
+          import re
+          import sys
+
+          path = pathlib.Path(sys.argv[1])
+          build_number = int(sys.argv[2])
+          source = path.read_text()
+
+          if path.suffix == ".kts":
+              source, code_count = re.subn(
+                  r'(?m)^(\s*versionCode\s*=\s*)\d+',
+                  rf'\g<1>{build_number}', source, count=1
+              )
+              source, name_count = re.subn(
+                  r'(?m)^(\s*versionName\s*=\s*)"[^"]*"',
+                  rf'\g<1>"1.{build_number}"', source, count=1
+              )
+          else:
+              source, code_count = re.subn(
+                  r'(?m)^(\s*versionCode\s+)\d+',
+                  rf'\g<1>{build_number}', source, count=1
+              )
+              source, name_count = re.subn(
+                  r'(?m)^(\s*versionName\s+)"[^"]*"',
+                  rf'\g<1>"1.{build_number}"', source, count=1
+              )
+
+          if code_count != 1 or name_count != 1:
+              raise SystemExit(
+                  "Could not safely update exactly one versionCode and versionName "
+                  f"(versionCode matches={code_count}, versionName matches={name_count})."
+              )
+
+          path.write_text(source)
+          print(f"Set versionCode={build_number}, versionName=1.{build_number}")
+          PY
+
+      - name: Install the fixed debug signing key
+        working-directory: ${{ env.PROJECT_DIR }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.android"
+
+          if [[ -f signing/debug.keystore ]]; then
+            cp signing/debug.keystore "$HOME/.android/debug.keystore"
+            echo "Fixed debug keystore installed."
+          else
+            echo "::warning::signing/debug.keystore is missing. This build will use a generated debug key and may not install over an APK signed with the previous key."
+          fi
+
+      - name: Build debug APK
+        working-directory: ${{ env.PROJECT_DIR }}/android
+        shell: bash
+        run: |
+          set -euo pipefail
           chmod +x gradlew
-          ./gradlew assembleDebug
+          ./gradlew --no-daemon assembleDebug
 
-      - name: Name the APK
-        run: cp "${{ env.PROJECT_DIR }}/android/app/build/outputs/apk/debug/app-debug.apk" "$GITHUB_WORKSPACE/LiveEdge-v${{ github.run_number }}.apk"
+      - name: Verify and name APK
+        env:
+          BUILD_NUMBER: ${{ github.run_number }}
+        shell: bash
+        run: |
+          set -euo pipefail
 
-      - name: Publish release
+          APK="${{ env.PROJECT_DIR }}/android/app/build/outputs/apk/debug/app-debug.apk"
+          if [[ ! -s "$APK" ]]; then
+            echo "::error::APK was not created or is empty."
+            exit 1
+          fi
+
+          cp "$APK" "$GITHUB_WORKSPACE/LiveEdge-v${BUILD_NUMBER}.apk"
+          ls -lh "$GITHUB_WORKSPACE/LiveEdge-v${BUILD_NUMBER}.apk"
+          sha256sum "$GITHUB_WORKSPACE/LiveEdge-v${BUILD_NUMBER}.apk"
+
+      - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ github.run_number }}
-          name: Version ${{ github.run_number }}
+          name: LiveEdge v${{ github.run_number }}
           files: LiveEdge-v${{ github.run_number }}.apk
+          generate_release_notes: true
