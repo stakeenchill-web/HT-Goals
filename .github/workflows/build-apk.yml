@@ -49,6 +49,10 @@ jobs:
           if [ ! -d android ]; then npx cap add android; fi
           npx cap sync android
 
+      - name: Apply icon, splash and theme
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: cp -r android-res/. android/app/src/main/res/
+
       - name: Set version from run number
         working-directory: ${{ env.PROJECT_DIR }}
         run: |
