@@ -58,7 +58,7 @@ jobs:
 
           if [[ "${#PACKAGES[@]}" -ne 1 ]]; then
             echo "::error::Expected exactly one project package.json, found ${#PACKAGES[@]}."
-            printf '%s\\n' "${PACKAGES[@]}"
+            printf '%s\n' "${PACKAGES[@]}"
             exit 1
           fi
 
