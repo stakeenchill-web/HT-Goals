@@ -76,27 +76,14 @@ jobs:
             exit 1
           fi
 
-      - name: Apply and test Phase 1 calculation engine
+      - name: Use the project files supplied in the selected ZIP
         shell: bash
         run: |
           set -euo pipefail
-          cp "$GITHUB_WORKSPACE/phase1/logic.mjs" "${PROJECT_DIR}/src/logic.js"
-          python3 - "${PROJECT_DIR}/src/main.js" <<'PY'
-          from pathlib import Path
-          import sys
-          path = Path(sys.argv[1])
-          source = path.read_text()
-          old = "const teamLine = (name, p) => (p.line === null ? `${esc(name)}: no signal` : `${esc(name)}: +${p.added} (Over ${p.line})`);"
-          new = "const teamLine = (name, p) => (p.line === null ? `${esc(name)}: NO SIGNAL` : `${esc(name)}: +${p.added} (market Over ${p.sourceLine} → remaining-goals Over ${p.equivalentLine})`);"
-          if old in source:
-              source = source.replace(old, new, 1)
-          elif "equivalentLine" in source and ("sourceLine" in source or "marketLine" in source):
-              print("Phase 1 Team Totals label is already present; leaving it unchanged.")
-          else:
-              raise SystemExit("Could not identify a supported Team Totals result label in src/main.js; refusing an unsafe patch.")
-          path.write_text(source)
-          PY
-          node "$GITHUB_WORKSPACE/phase1/test.mjs"
+          test -f "${PROJECT_DIR}/src/logic.js"
+          test -f "${PROJECT_DIR}/src/main.js"
+          echo "Using the calculation engine and application source from ${PROJECT_ZIP}."
+          echo "The ZIP's own npm test script will be run after dependencies are installed."
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
