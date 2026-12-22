@@ -4,7 +4,7 @@ on:
   push:
     branches: [main]
     paths:
-      - 'liveedge.zip'
+      - '**.zip'
       - '.github/workflows/build-apk.yml'
   workflow_dispatch:
 
@@ -23,19 +23,27 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v4
 
-      - name: Select and extract the latest LiveEdge project ZIP
+      - name: Select and extract the latest uploaded LiveEdge project ZIP
         shell: bash
         run: |
           set -euo pipefail
 
-          ZIP="liveedge.zip"
-          if [[ ! -f "$ZIP" ]]; then
-            echo "::error::Expected project archive '$ZIP' was not found in the repository root."
-            echo "Upload the latest project using the exact filename liveedge.zip."
+          # Select the most recently committed ZIP project. Old ZIPs remain in
+          # the repository; they are not deleted or modified.
+          ZIP="$(git log -1 --format= --name-only --diff-filter=AM -- '*.zip' | sed '/^[[:space:]]*$/d' | tail -n 1)"
+          if [[ -z "$ZIP" || ! -f "$ZIP" ]]; then
+            echo "::error::No newly committed ZIP project could be selected."
+            echo "Upload and commit a project ZIP anywhere in the repository."
             exit 1
           fi
 
-          echo "Building project archive: $ZIP"
+          if [[ "${ZIP,,}" != *.zip ]]; then
+            echo "::error::Selected file is not a ZIP archive: $ZIP"
+            exit 1
+          fi
+
+          echo "Building latest uploaded project archive: $ZIP"
+          echo "PROJECT_ZIP=$ZIP" >> "$GITHUB_ENV"
           sha256sum "$ZIP"
 
           mkdir -p "$RUNNER_TEMP/liveedge-src"
@@ -50,7 +58,7 @@ jobs:
 
           if [[ "${#PACKAGES[@]}" -ne 1 ]]; then
             echo "::error::Expected exactly one project package.json, found ${#PACKAGES[@]}."
-            printf '%s\n' "${PACKAGES[@]}"
+            printf '%s\\n' "${PACKAGES[@]}"
             exit 1
           fi
 
@@ -80,9 +88,13 @@ jobs:
           source = path.read_text()
           old = "const teamLine = (name, p) => (p.line === null ? `${esc(name)}: no signal` : `${esc(name)}: +${p.added} (Over ${p.line})`);"
           new = "const teamLine = (name, p) => (p.line === null ? `${esc(name)}: NO SIGNAL` : `${esc(name)}: +${p.added} (market Over ${p.sourceLine} → remaining-goals Over ${p.equivalentLine})`);"
-          if old not in source:
-              raise SystemExit("Could not locate the expected Team Totals result label in src/main.js; refusing an unsafe patch.")
-          path.write_text(source.replace(old, new, 1))
+          if old in source:
+              source = source.replace(old, new, 1)
+          elif "equivalentLine" in source and ("sourceLine" in source or "marketLine" in source):
+              print("Phase 1 Team Totals label is already present; leaving it unchanged.")
+          else:
+              raise SystemExit("Could not identify a supported Team Totals result label in src/main.js; refusing an unsafe patch.")
+          path.write_text(source)
           PY
           node "$GITHUB_WORKSPACE/phase1/test.mjs"
 
