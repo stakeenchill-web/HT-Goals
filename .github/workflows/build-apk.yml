@@ -72,8 +72,6 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 20
-          cache: npm
-          cache-dependency-path: ${{ env.PROJECT_DIR }}/package-lock.json
 
       - name: Set up Java
         uses: actions/setup-java@v4
@@ -95,7 +93,7 @@ jobs:
           fi
 
           if node -e "process.exit(require('./package.json').scripts?.test ? 0 : 1)"; then
-            npm test -- --run
+            npm test
           else
             echo "No test script is defined; skipping tests."
           fi
