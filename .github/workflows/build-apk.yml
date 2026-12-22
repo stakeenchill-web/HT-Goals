@@ -37,10 +37,11 @@ jobs:
           distribution: temurin
           java-version: 17
 
-      - name: Install and build web app
+      - name: Install, test and build web app
         working-directory: ${{ env.PROJECT_DIR }}
         run: |
           npm install
+          npm test
           npm run build
 
       - name: Add Android project
