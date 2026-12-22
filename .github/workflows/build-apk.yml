@@ -79,6 +79,11 @@ jobs:
           distribution: temurin
           java-version: 17
 
+      - name: Cache Gradle dependencies
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: false
+
       - name: Install dependencies, run available tests and build web app
         working-directory: ${{ env.PROJECT_DIR }}
         shell: bash
@@ -196,13 +201,31 @@ jobs:
             echo "::warning::signing/debug.keystore is missing. This build will use a generated debug key and may not install over an APK signed with the previous key."
           fi
 
-      - name: Build debug APK
+      - name: Build debug APK (retry transient dependency failures)
         working-directory: ${{ env.PROJECT_DIR }}/android
         shell: bash
         run: |
           set -euo pipefail
           chmod +x gradlew
-          ./gradlew --no-daemon assembleDebug
+
+          # Maven Central can temporarily return HTTP 429 when many dependencies
+          # are requested at once. Gradle's cache plus bounded retries avoids
+          # failing the whole build for a temporary repository rate limit.
+          for attempt in 1 2 3; do
+            echo "Gradle build attempt $attempt of 3"
+            if ./gradlew --no-daemon --max-workers=2 assembleDebug; then
+              exit 0
+            fi
+
+            if [[ "$attempt" -lt 3 ]]; then
+              delay=$((attempt * 45))
+              echo "Gradle build failed; retrying in $delay seconds..."
+              sleep "$delay"
+            fi
+          done
+
+          echo "::error::APK build failed after 3 attempts. Review the Gradle error above."
+          exit 1
 
       - name: Verify and name APK
         env:
