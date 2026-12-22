@@ -1,0 +1,83 @@
+name: Build LiveEdge APK
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '*.zip'
+      - '.github/workflows/build-apk.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unzip the project
+        run: |
+          ZIP=$(ls *.zip 2>/dev/null | head -n 1)
+          if [ -z "$ZIP" ]; then echo "No .zip found in the repo root"; exit 1; fi
+          echo "Using $ZIP"
+          mkdir -p "$RUNNER_TEMP/src"
+          unzip -q "$ZIP" -d "$RUNNER_TEMP/src"
+          PKG=$(find "$RUNNER_TEMP/src" -name package.json -not -path '*/node_modules/*' | head -n 1)
+          if [ -z "$PKG" ]; then echo "No package.json inside the zip"; exit 1; fi
+          echo "PROJECT_DIR=$(dirname "$PKG")" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Install and build web app
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          npm install
+          npm run build
+
+      - name: Add Android project
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          if [ ! -d android ]; then npx cap add android; fi
+          npx cap sync android
+
+      - name: Set version from run number
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          sed -i "s/versionCode 1/versionCode ${{ github.run_number }}/" android/app/build.gradle
+          sed -i "s/versionName \"1.0\"/versionName \"1.${{ github.run_number }}\"/" android/app/build.gradle
+
+      - name: Use the fixed signing key
+        # Same key every build, so each new APK installs over the old one.
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          mkdir -p ~/.android
+          if [ -f signing/debug.keystore ]; then
+            cp signing/debug.keystore ~/.android/debug.keystore
+          else
+            echo "WARNING: signing/debug.keystore missing. Updates will not install over older versions."
+          fi
+
+      - name: Build APK
+        working-directory: ${{ env.PROJECT_DIR }}/android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug
+
+      - name: Name the APK
+        run: cp "${{ env.PROJECT_DIR }}/android/app/build/outputs/apk/debug/app-debug.apk" "$GITHUB_WORKSPACE/LiveEdge-v${{ github.run_number }}.apk"
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ github.run_number }}
+          name: Version ${{ github.run_number }}
+          files: LiveEdge-v${{ github.run_number }}.apk
