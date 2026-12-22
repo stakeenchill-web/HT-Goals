@@ -68,6 +68,24 @@ jobs:
             exit 1
           fi
 
+      - name: Apply and test Phase 1 calculation engine
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp "$GITHUB_WORKSPACE/phase1/logic.mjs" "${PROJECT_DIR}/src/logic.js"
+          python3 - "${PROJECT_DIR}/src/main.js" <<'PY'
+          from pathlib import Path
+          import sys
+          path = Path(sys.argv[1])
+          source = path.read_text()
+          old = "const teamLine = (name, p) => (p.line === null ? `${esc(name)}: no signal` : `${esc(name)}: +${p.added} (Over ${p.line})`);"
+          new = "const teamLine = (name, p) => (p.line === null ? `${esc(name)}: NO SIGNAL` : `${esc(name)}: +${p.added} (market Over ${p.sourceLine} → remaining-goals Over ${p.equivalentLine})`);"
+          if old not in source:
+              raise SystemExit("Could not locate the expected Team Totals result label in src/main.js; refusing an unsafe patch.")
+          path.write_text(source.replace(old, new, 1))
+          PY
+          node "$GITHUB_WORKSPACE/phase1/test.mjs"
+
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
